@@ -1,0 +1,236 @@
+# Live Webcam Drawing (Jupyter) — Hand + Color + Mouse
+# Controls: H=Hand, C=Color, M=Mouse, R=Clear, Q/Esc=Quit
+
+import cv2
+import numpy as np
+import urllib.request
+from pathlib import Path
+
+import mediapipe as mp
+
+
+WINDOW = "Live Webcam Drawing"
+
+# ---- tuning ----
+BRUSH_COLOR = (0, 0, 255)   # BGR (red)
+THICKNESS = 6
+TIP_RADIUS = 8
+ALPHA = 0.95
+
+# Color tracking HSV range (default: blue-ish marker). Adjust if needed.
+LOWER_HSV = (90, 80, 80)
+UPPER_HSV = (130, 255, 255)
+MIN_AREA = 600
+ERODE_ITERS = 1
+DILATE_ITERS = 2
+
+# Hand tracking (MediaPipe Tasks)
+NUM_HANDS = 1
+MIN_HAND_DET = 0.6
+MIN_HAND_PRES = 0.6
+MIN_TRACK = 0.6
+MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+
+# ---- helpers ----
+def make_canvas(h, w):
+    return np.zeros((h, w, 3), dtype=np.uint8)
+
+def clear_canvas(canvas):
+    canvas[:] = 0
+
+def draw_line(canvas, p1, p2, color, thickness):
+    cv2.line(canvas, p1, p2, color, thickness, lineType=cv2.LINE_AA)
+
+def draw_point(canvas, p, color, radius):
+    cv2.circle(canvas, p, radius, color, thickness=-1, lineType=cv2.LINE_AA)
+
+def overlay_canvas(frame, canvas, alpha):
+    if alpha <= 0:
+        return frame
+    mask = np.any(canvas != 0, axis=2)
+    if not np.any(mask):
+        return frame
+    blended = cv2.addWeighted(frame, 1.0 - alpha, canvas, alpha, 0)
+    out = frame.copy()
+    out[mask] = blended[mask]
+    return out
+
+def draw_ui(frame, mode):
+    lines = [
+        f"Mode: {mode.upper()}",
+        "H: Hand   C: Color   M: Mouse",
+        "R: Clear  Q / ESC: Quit",
+    ]
+    y = 28
+    for i, t in enumerate(lines):
+        cv2.putText(frame, t, (12, y + i * 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,0,0), 3, cv2.LINE_AA)
+        cv2.putText(frame, t, (12, y + i * 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,255,255), 1, cv2.LINE_AA)
+
+def key_to_char(k):
+    if k < 0:
+        return ""
+    if k == 27:
+        return "esc"
+    return chr(k & 0xFF).lower()
+
+# ---- mouse mode state ----
+mouse_enabled = False
+mouse_drawing = False
+mouse_prev = None
+canvas_ref = None
+
+def on_mouse(event, x, y, flags, userdata):
+    global mouse_drawing, mouse_prev
+    if not mouse_enabled or canvas_ref is None:
+        return
+    if event == cv2.EVENT_LBUTTONDOWN:
+        mouse_drawing = True
+        mouse_prev = (x, y)
+    elif event == cv2.EVENT_LBUTTONUP:
+        mouse_drawing = False
+        mouse_prev = None
+    elif event == cv2.EVENT_MOUSEMOVE and mouse_drawing:
+        cur = (x, y)
+        if mouse_prev is not None:
+            draw_line(canvas_ref, mouse_prev, cur, BRUSH_COLOR, THICKNESS)
+        mouse_prev = cur
+
+# ---- color tracking ----
+def find_marker_center(frame_bgr):
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, np.array(LOWER_HSV, np.uint8), np.array(UPPER_HSV, np.uint8))
+    if ERODE_ITERS > 0:
+        mask = cv2.erode(mask, None, iterations=ERODE_ITERS)
+    if DILATE_ITERS > 0:
+        mask = cv2.dilate(mask, None, iterations=DILATE_ITERS)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    cnt = max(contours, key=cv2.contourArea)
+    if cv2.contourArea(cnt) < MIN_AREA:
+        return None
+    m = cv2.moments(cnt)
+    if m["m00"] == 0:
+        return None
+    return (int(m["m10"]/m["m00"]), int(m["m01"]/m["m00"]))
+
+# ---- hand landmarker (Tasks API) ----
+def ensure_model(path: Path):
+    if path.exists():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    urllib.request.urlretrieve(MODEL_URL, str(path))
+
+model_path = Path("hand_landmarker.task").resolve()
+ensure_model(model_path)
+
+BaseOptions = mp.tasks.BaseOptions
+HandLandmarker = mp.tasks.vision.HandLandmarker
+HandLandmarkerOptions = mp.tasks.vision.HandLandmarkerOptions
+RunningMode = mp.tasks.vision.RunningMode
+
+hand_options = HandLandmarkerOptions(
+    base_options=BaseOptions(model_asset_path=str(model_path)),
+    running_mode=RunningMode.IMAGE,
+    num_hands=NUM_HANDS,
+    min_hand_detection_confidence=MIN_HAND_DET,
+    min_hand_presence_confidence=MIN_HAND_PRES,
+    min_tracking_confidence=MIN_TRACK,
+)
+hand_landmarker = HandLandmarker.create_from_options(hand_options)
+
+def index_tip_px(frame_bgr):
+    h, w = frame_bgr.shape[:2]
+    rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+    res = hand_landmarker.detect(mp_image)
+    if not res.hand_landmarks:
+        return None
+    lm = res.hand_landmarks[0][8]  # index fingertip
+    x = int(lm.x * w)
+    y = int(lm.y * h)
+    return (max(0, min(w-1, x)), max(0, min(h-1, y)))
+
+# ---- main loop ----
+cap = cv2.VideoCapture(0)
+if not cap.isOpened():
+    raise RuntimeError("Could not open webcam (device 0)")
+
+ok, frame = cap.read()
+if not ok or frame is None:
+    cap.release()
+    raise RuntimeError("Could not read initial frame")
+
+frame = cv2.flip(frame, 1)
+H, W = frame.shape[:2]
+canvas = make_canvas(H, W)
+canvas_ref = canvas  # for mouse callback
+
+mode = "hand"
+prev_hand = None
+prev_color = None
+
+cv2.namedWindow(WINDOW)
+cv2.setMouseCallback(WINDOW, on_mouse)
+
+try:
+    while True:
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            break
+        frame = cv2.flip(frame, 1)
+
+        if mode == "mouse":
+            mouse_enabled = True
+        else:
+            mouse_enabled = False
+            mouse_drawing = False
+            mouse_prev = None
+
+        if mode == "hand":
+            tip = index_tip_px(frame)
+            if tip is None:
+                prev_hand = None
+            else:
+                draw_point(canvas, tip, BRUSH_COLOR, max(2, TIP_RADIUS // 2))
+                if prev_hand is not None:
+                    draw_line(canvas, prev_hand, tip, BRUSH_COLOR, THICKNESS)
+                prev_hand = tip
+
+        elif mode == "color":
+            c = find_marker_center(frame)
+            if c is None:
+                prev_color = None
+            else:
+                draw_point(canvas, c, BRUSH_COLOR, max(2, TIP_RADIUS // 2))
+                if prev_color is not None:
+                    draw_line(canvas, prev_color, c, BRUSH_COLOR, THICKNESS)
+                prev_color = c
+
+        out = overlay_canvas(frame, canvas, ALPHA)
+        draw_ui(out, mode)
+        cv2.imshow(WINDOW, out)
+
+        ch = key_to_char(cv2.waitKey(1))
+        if ch in ("q", "esc"):
+            break
+        if ch == "r":
+            clear_canvas(canvas)
+            prev_hand = None
+            prev_color = None
+        if ch == "h":
+            mode = "hand"
+            prev_hand = None
+        if ch == "c":
+            mode = "color"
+            prev_color = None
+        if ch == "m":
+            mode = "mouse"
+
+finally:
+    cap.release()
+    cv2.destroyAllWindows()
+    try:
+        hand_landmarker.close()
+    except Exception:
+        pass
